@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Sends the same requests to a running members app and checks each status code, so both apps
+# are proven to behave alike before they are benchmarked. Usage: bin/check http://127.0.0.1:PORT
+set -uo pipefail
+base="${1:?usage: bin/check BASE_URL}"
+run="$(date +%s%N)"
+failures=0
+
+expect() {
+  local want="$1" method="$2" path="$3" body="${4:-}"
+  local got
+  if [[ -n "$body" ]]; then
+    got="$(curl -s -o /dev/null -w '%{http_code}' -X "$method" -H 'content-type: application/json' -d "$body" "$base$path")"
+  else
+    got="$(curl -s -o /dev/null -w '%{http_code}' -X "$method" "$base$path")"
+  fi
+  if [[ "$got" == "$want" ]]; then
+    printf 'ok    %s %s %s\n' "$want" "$method" "$path"
+  else
+    printf 'FAIL  %s %s %s (got %s)\n' "$want" "$method" "$path" "$got"
+    failures=$((failures + 1))
+  fi
+}
+
+expect 200 GET  /
+expect 200 GET  /hello
+expect 200 GET  /members/42
+expect 404 GET  /members/999999999
+expect 400 GET  /members/abc
+expect 200 GET  "/members?limit=5"
+expect 422 GET  "/members?limit=500"
+expect 201 POST /members "{\"name\":\" Ada \",\"email\":\"Ada-$run@Example.com\"}"
+expect 409 POST /members "{\"name\":\"Ada\",\"email\":\"ada-$run@example.com\"}"
+expect 422 POST /members '{"name":"Ada","email":"nope"}'
+expect 422 POST /members '{"name":"   ","email":"x@example.com"}'
+expect 400 POST /members '{"name":'
+expect 201 POST /members/42/payments '{"amount_cents":2500}'
+expect 404 POST /members/999999999/payments '{"amount_cents":2500}'
+expect 422 POST /members/42/payments '{"amount_cents":-5}'
+expect 404 GET  /nope
+
+echo
+if (( failures )); then echo "$failures failed"; exit 1; else echo "all passed"; fi

@@ -1,0 +1,20 @@
+name: brisk
+
+services:
+  # The members app on brisk (Rust).
+  rust:
+    env_var: RUST_PORT
+  # The same members app on Sinatra (Ruby), for the comparison.
+  sinatra:
+    env_var: SINATRA_PORT
+  postgres:
+    env_var: DB_PORT
+
+computed:
+  COMPOSE_PROJECT_NAME:
+    value: "${project_name}${instance:+-${instance}}"
+    env_file: .env
+  # Both apps share this database, so the benchmark compares only the frameworks.
+  DATABASE_URL:
+    value: "postgres://brisk:brisk@127.0.0.1:${postgres.port}/brisk"
+    env_file: .env

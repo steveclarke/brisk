@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Benchmarks the members app on brisk (Rust) against the same app on Sinatra (Ruby).
+#
+# Each app is started fresh on the shared Postgres, checked with bin/check, warmed up, then
+# loaded with oha for each scenario. The database is reseeded before each app. Results go to
+# bench/results/YYYY-MM-DD-HHMM.md.
+#
+# Usage: bin/bench [seconds per scenario, default 15] [connections, default 64]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+set -a; . ./.env; set +a
+
+duration="${1:-15}"
+connections="${2:-64}"
+mkdir -p bench/results
+results="bench/results/$(date +%Y-%m-%d-%H%M).md"
+log_dir="$(mktemp -d)"
+app_pid=""
+
+stop_app() {
+  if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
+    kill "$app_pid"
+    while kill -0 "$app_pid" 2>/dev/null; do sleep 0.2; done
+  fi
+  app_pid=""
+}
+cleanup() { stop_app; rm -rf "$log_dir"; }
+trap cleanup EXIT
+
+seed() {
+  docker compose exec -T postgres psql -q -U brisk brisk < bench/seed.sql
+}
+
+wait_for() {
+  for _ in $(seq 1 50); do
+    curl -sf "$1/hello" >/dev/null && return 0
+    sleep 0.2
+  done
+  echo "app at $1 did not start" >&2
+  exit 1
+}
+
+# Resident memory of a process and all its children, in MB.
+rss_mb() {
+  local pids
+  pids="$1 $(pgrep -P "$1" | tr '\n' ' ')"
+  ps -o rss= -p ${pids// /,} | awk '{ kb += $1 } END { printf "%.0f", kb / 1024 }'
+}
+
+# One oha run; prints "rps|p50 ms|p99 ms|non-2xx".
+load() {
+  local base="$1" scenario="$2" out
+  case "$scenario" in
+    hello)   out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json "$base/hello")" ;;
+    show)    out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json \
+                  --rand-regex-url "$base/members/[1-9][0-9]{3}")" ;;
+    list)    out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json "$base/members?limit=20")" ;;
+    payment) out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json -m POST \
+                  -H 'content-type: application/json' -d '{"amount_cents":100}' \
+                  --rand-regex-url "$base/members/[1-9][0-9]{3}/payments")" ;;
+  esac
+  jq -r '[
+      (.summary.requestsPerSec | floor),
+      (.latencyPercentiles.p50 * 1000 * 100 | round / 100),
+      (.latencyPercentiles.p99 * 1000 * 100 | round / 100),
+      ([.statusCodeDistribution | to_entries[] | select(.key | test("^2") | not) | .value] | add // 0)
+    ] | join("|")' <<<"$out"
+}
+
+declare -A row
+scenarios=(hello show list payment)
+
+bench_app() {
+  local name="$1" base="$2"
+  seed
+  wait_for "$base"
+  bin/check "$base" >/dev/null
+  seed
+  oha -z 5s -c "$connections" --no-tui "$base/members/42" >/dev/null   # warm-up (YJIT, pools)
+  for scenario in "${scenarios[@]}"; do
+    row["$name,$scenario"]="$(load "$base" "$scenario")"
+    echo "  $name $scenario: ${row["$name,$scenario"]}" >&2
+  done
+  row["$name,rss"]="$(rss_mb "$app_pid")"
+  stop_app
+}
+
+echo "building brisk (release)" >&2
+cargo build --release -q -p members-rust
+
+echo "brisk (Rust)" >&2
+./target/release/members-rust >"$log_dir/rust.log" 2>&1 &
+app_pid=$!
+bench_app rust "http://127.0.0.1:$RUST_PORT"
+
+echo "Sinatra (Ruby, Puma, YJIT)" >&2
+(cd apps/members-sinatra && RUBY_YJIT_ENABLE=1 exec bundle exec puma -C puma.rb config.ru) >"$log_dir/sinatra.log" 2>&1 &
+app_pid=$!
+bench_app sinatra "http://127.0.0.1:$SINATRA_PORT"
+
+describe() {
+  case "$1" in
+    hello)   echo "GET /hello (no database)" ;;
+    show)    echo "GET /members/:id (one row)" ;;
+    list)    echo "GET /members?limit=20 (20 rows)" ;;
+    payment) echo "POST /members/:id/payments (transaction, 2 writes)" ;;
+  esac
+}
+
+{
+  echo "# brisk vs Sinatra, $(date '+%Y-%m-%d %H:%M')"
+  echo
+  echo "$(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores; oha, $connections connections, ${duration}s per scenario,"
+  echo "on the same machine as both apps and Postgres $(docker compose exec -T postgres postgres --version | awk '{print $3}') in Docker."
+  echo "Rust $(rustc --version | awk '{print $2}') release build; $(cd apps/members-sinatra && ruby -v | awk '{print $1, $2}') with YJIT, Puma 10 workers x 5 threads."
+  echo "Both apps hold 50 database connections."
+  echo
+  echo "| Scenario | brisk req/s | Sinatra req/s | Speed-up | brisk p50 / p99 ms | Sinatra p50 / p99 ms | Errors (brisk / Sinatra) |"
+  echo "|---|---:|---:|---:|---|---|---|"
+  for scenario in "${scenarios[@]}"; do
+    IFS='|' read -r r_rps r_p50 r_p99 r_err <<<"${row["rust,$scenario"]}"
+    IFS='|' read -r s_rps s_p50 s_p99 s_err <<<"${row["sinatra,$scenario"]}"
+    speedup="$(awk -v a="$r_rps" -v b="$s_rps" 'BEGIN { printf "%.1fx", a / b }')"
+    printf '| %s | %s | %s | %s | %s / %s | %s / %s | %s / %s |\n' \
+      "$(describe "$scenario")" "$r_rps" "$s_rps" "$speedup" "$r_p50" "$r_p99" "$s_p50" "$s_p99" "$r_err" "$s_err"
+  done
+  echo
+  echo "Memory after the run (resident, all processes): brisk ${row[rust,rss]} MB, Sinatra ${row[sinatra,rss]} MB."
+} | tee "$results"
+
+echo >&2
+echo "saved $results" >&2

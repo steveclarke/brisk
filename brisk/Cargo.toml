@@ -1,0 +1,17 @@
+[package]
+name = "brisk"
+version = "0.1.0"
+description = "A small web framework built for agents to write in"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

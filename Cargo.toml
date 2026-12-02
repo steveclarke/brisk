@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["brisk", "apps/members-rust"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+brisk = { path = "brisk" }
+bytes = "1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

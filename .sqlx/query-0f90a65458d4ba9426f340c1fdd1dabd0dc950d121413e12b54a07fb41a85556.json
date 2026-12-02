@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "update members set balance_cents = balance_cents - $2 where id = $1\n         returning balance_cents",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "balance_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "members",
+            "name": "balance_cents"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0f90a65458d4ba9426f340c1fdd1dabd0dc950d121413e12b54a07fb41a85556"
+}

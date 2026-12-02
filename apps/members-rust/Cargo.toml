@@ -1,0 +1,13 @@
+[package]
+name = "members-rust"
+version = "0.1.0"
+description = "A members-and-dues API on brisk"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+brisk.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
