@@ -7,3 +7,4 @@ bench/results/*.json
 /apps/members-rails/tmp/*
 !/apps/members-rails/log/.keep
 !/apps/members-rails/tmp/.keep
+/apps/members-rails/config/master.key

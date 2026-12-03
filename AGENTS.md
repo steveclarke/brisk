@@ -2,8 +2,7 @@
 
 brisk is a small Rust web framework built for agents to write in, plus a members-and-dues app on
 it and the same app in Sinatra for comparison. It is an experiment, started 2026-12-02 after
-Laravel's Rust and Go betas and DHH's post on transaction scripts; the discussion is in Hugo at
-`factory/discussions/agent-native-framework.md`.
+Laravel's Rust and Go betas and DHH's post on transaction scripts.
 
 ## Layout
 
