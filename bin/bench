@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Benchmarks the members app on brisk (Rust) against the same app on Sinatra (Ruby).
+# Benchmarks the members app on brisk (Rust) against the same app on Sinatra and on Rails with
+# Active Record (Ruby).
 #
 # Each round starts each app fresh on the shared Postgres, checks it with bin/check, reseeds the
 # database, warms every scenario, then loads each scenario with oha. Rounds alternate which app
@@ -51,7 +52,7 @@ seed() {
 }
 
 wait_for() {
-  for _ in $(seq 1 50); do
+  for _ in $(seq 1 100); do
     curl -sf "$1/hello" >/dev/null && return 0
     sleep 0.2
   done
@@ -100,6 +101,9 @@ start_app() {
   case "$1" in
     rust)    "./target/release/$rust_crate" >"$work/rust.log" 2>&1 & ;;
     sinatra) (cd apps/members-sinatra && exec bundle exec puma -C puma.rb "$rackup") >"$work/sinatra.log" 2>&1 & ;;
+    # Rails reads sqlite3: URLs; logs at warn, since the other apps log nothing per request.
+    rails)   (cd apps/members-rails && DATABASE_URL="${DATABASE_URL/#sqlite:/sqlite3:}" RAILS_LOG_LEVEL=warn \
+                SECRET_KEY_BASE_DUMMY=1 exec bundle exec puma -C config/puma.rb) >"$work/rails.log" 2>&1 & ;;
   esac
   app_pid=$!
 }
@@ -108,6 +112,7 @@ base_url() {
   case "$1" in
     rust)    echo "http://127.0.0.1:$RUST_PORT" ;;
     sinatra) echo "http://127.0.0.1:$SINATRA_PORT" ;;
+    rails)   echo "http://127.0.0.1:$RAILS_PORT" ;;
   esac
 }
 
@@ -140,8 +145,11 @@ spread() {
 echo "building brisk (release)" >&2
 cargo build --release -q -p "$rust_crate"
 
+apps=(rust sinatra rails)
 for round in $(seq 1 "$rounds"); do
-  if (( round % 2 )); then order=(rust sinatra); else order=(sinatra rust); fi
+  # Rotate which app goes first, so no app always runs on a database the others have written to.
+  shift_by=$(( (round - 1) % ${#apps[@]} ))
+  order=("${apps[@]:shift_by}" "${apps[@]:0:shift_by}")
   for name in "${order[@]}"; do bench_app "$name" "$round"; done
 done
 
@@ -155,35 +163,44 @@ describe() {
 }
 
 yjit="$(cd apps/members-sinatra && ruby -e 'print RubyVM::YJIT.enabled? ? "on" : "off"')"
+ruby_version="$(cd apps/members-sinatra && ruby -v | awk '{print $1, $2}')"
+rails_version="$(cd apps/members-rails && bundle exec rails -v | awk '{print $2}')"
+errors() { cat "$work/$1.$2".* | awk '{ s += $4 } END { print s }'; }
+ratio() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1fx", a / b }'; }
 {
-  echo "# brisk vs Sinatra on $backend, $(date '+%Y-%m-%d %H:%M')"
+  echo "# brisk vs Sinatra vs Rails on $backend, $(date '+%Y-%m-%d %H:%M')"
   echo
   if [[ "$backend" == postgres ]]; then
     database="Postgres $(docker compose exec -T postgres postgres --version | awk '{print $3}') (in Docker Desktop)"
   else
     database="SQLite in WAL mode (a file opened by each app)"
   fi
-  echo "- Machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, running oha, both apps and $database."
-  echo "- Load: oha, $connections connections, ${duration}s per scenario after a warm-up; median of $rounds rounds, alternating which app goes first."
+  echo "- Machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, running oha, all three apps and $database."
+  echo "- Load: oha, $connections connections, ${duration}s per scenario after a warm-up; median of $rounds rounds, rotating which app goes first."
   echo "- brisk: Rust $(rustc --version | awk '{print $2}') release build, $DB_POOL database connections."
-  echo "- Sinatra: $(cd apps/members-sinatra && ruby -v | awk '{print $1, $2}'), YJIT $yjit, Puma $WEB_CONCURRENCY workers x $THREADS threads, $DB_POOL database connections."
+  echo "- Sinatra and Rails $rails_version (API mode, Active Record): $ruby_version, YJIT $yjit, Puma $WEB_CONCURRENCY workers x $THREADS threads, $DB_POOL database connections each."
   echo
-  echo "| Scenario | brisk req/s | Sinatra req/s | Speed-up | brisk p50 / p99 ms | Sinatra p50 / p99 ms | Errors (brisk / Sinatra) |"
-  echo "|---|---:|---:|---:|---|---|---|"
+  echo "| Scenario | brisk req/s | Sinatra req/s | Rails req/s | brisk vs Sinatra | brisk vs Rails |"
+  echo "|---|---:|---:|---:|---:|---:|"
   for scenario in "${scenarios[@]}"; do
-    r_rps="$(median rust "$scenario" 1)"; s_rps="$(median sinatra "$scenario" 1)"
-    printf '| %s | %s (%s) | %s (%s) | %s | %s / %s | %s / %s | %s / %s |\n' \
-      "$(describe "$scenario")" \
-      "$r_rps" "$(spread rust "$scenario")" "$s_rps" "$(spread sinatra "$scenario")" \
-      "$(awk -v a="$r_rps" -v b="$s_rps" 'BEGIN { printf "%.1fx", a / b }')" \
+    r="$(median rust "$scenario" 1)"; s="$(median sinatra "$scenario" 1)"; a="$(median rails "$scenario" 1)"
+    printf '| %s | %s (%s) | %s (%s) | %s (%s) | %s | %s |\n' "$(describe "$scenario")" \
+      "$r" "$(spread rust "$scenario")" "$s" "$(spread sinatra "$scenario")" "$a" "$(spread rails "$scenario")" \
+      "$(ratio "$r" "$s")" "$(ratio "$r" "$a")"
+  done
+  echo
+  echo "| Scenario | p50 / p99 ms: brisk | Sinatra | Rails | Errors: brisk / Sinatra / Rails |"
+  echo "|---|---|---|---|---|"
+  for scenario in "${scenarios[@]}"; do
+    printf '| %s | %s / %s | %s / %s | %s / %s | %s / %s / %s |\n' "$(describe "$scenario")" \
       "$(median rust "$scenario" 2)" "$(median rust "$scenario" 3)" \
       "$(median sinatra "$scenario" 2)" "$(median sinatra "$scenario" 3)" \
-      "$(cat "$work/rust.$scenario".* | awk '{ s += $4 } END { print s }')" \
-      "$(cat "$work/sinatra.$scenario".* | awk '{ s += $4 } END { print s }')"
+      "$(median rails "$scenario" 2)" "$(median rails "$scenario" 3)" \
+      "$(errors rust "$scenario")" "$(errors sinatra "$scenario")" "$(errors rails "$scenario")"
   done
   echo
   echo "Requests per second are medians, with the range across rounds in brackets. Errors are totals across rounds."
-  echo "Peak memory (physical footprint, all processes, median): brisk $(median rust memory 1) MB, Sinatra $(median sinatra memory 1) MB."
+  echo "Peak memory (physical footprint, all processes, median): brisk $(median rust memory 1) MB, Sinatra $(median sinatra memory 1) MB, Rails $(median rails memory 1) MB."
 } | tee "$results"
 
 echo >&2

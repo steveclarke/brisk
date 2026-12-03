@@ -1,0 +1,14 @@
+# Every environment reads DATABASE_URL, which the benchmark sets to the shared Postgres
+# database or SQLite file (postgres://... or sqlite3:/path). The schema comes from the Rust
+# apps' migrations, so this app has none of its own.
+default: &default
+  url: <%= ENV["DATABASE_URL"] %>
+  max_connections: <%= ENV.fetch("THREADS", 5) %>
+  # SQLite only: wait up to 5s for the write lock (Rails' busy handler releases Ruby's lock).
+  timeout: 5000
+
+development:
+  <<: *default
+
+production:
+  <<: *default

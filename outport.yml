@@ -7,6 +7,9 @@ services:
   # The same members app on Sinatra (Ruby), for the comparison.
   sinatra:
     env_var: SINATRA_PORT
+  # The same app on Rails with Active Record.
+  rails:
+    env_var: RAILS_PORT
   postgres:
     env_var: DB_PORT
 
