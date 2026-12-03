@@ -53,7 +53,7 @@ sqlx migrate run --source apps/members-rust/migrations
 cargo run --release -p members-rust          # the app, on RUST_PORT
 cargo test --release -p members-rust         # needs the database
 bin/check http://127.0.0.1:$RUST_PORT
-bin/bench                                    # starts and stops both apps itself
+bin/bench                                    # starts and stops every app itself
 ```
 
 The Sinatra app runs with `bundle exec puma -C puma.rb config.ru` in `apps/members-sinatra`
