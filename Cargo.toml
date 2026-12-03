@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["brisk", "apps/members-rust"]
+members = ["brisk", "apps/members-rust", "apps/members-sqlite"]
 
 [workspace.package]
 edition = "2024"
@@ -15,7 +15,7 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "sqlite-bundled", "macros", "migrate", "sqlx-toml"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net"] }
 
 [profile.release]

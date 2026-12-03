@@ -1,0 +1,6 @@
+[env]
+# SQLite (bundled by sqlx) keeps memory statistics behind one global mutex taken on every
+# allocation. brisk runs every SQLite connection on its own thread in one process, so that
+# mutex became the bottleneck: listing 20 rows ran at half Sinatra's speed. Turning the
+# statistics off removes the lock; nothing in brisk reads them.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

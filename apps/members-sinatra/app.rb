@@ -14,10 +14,18 @@ class MembersApp < Sinatra::Base
   set :host_authorization, permitted_hosts: []
 
   # One pool per Puma worker, one connection per thread.
-  DB = ConnectionPool.new(size: 5) do
+  DB = ConnectionPool.new(size: Integer(ENV.fetch("THREADS", 5))) do
     PG.connect(ENV.fetch("DATABASE_URL")).tap do |conn|
       conn.type_map_for_results = PG::BasicTypeMapForResults.new(conn)
+      conn.instance_variable_set(:@prepared, {})
     end
+  end
+
+  # Runs a statement, preparing it once per connection, as sqlx does on the Rust side.
+  def self.sql(db, statement, params = [])
+    prepared = db.instance_variable_get(:@prepared)
+    name = prepared[statement] ||= "s#{prepared.size}".tap { |n| db.prepare(n, statement) }
+    db.exec_prepared(name, params)
   end
 
   MEMBER = "id, name, email, balance_cents, created_at::text as created_at"
@@ -35,7 +43,7 @@ class MembersApp < Sinatra::Base
 
   get "/" do
     content_type :html
-    count = DB.with { |db| db.exec("select count(*) from members").getvalue(0, 0) }
+    count = DB.with { |db| MembersApp.sql(db, "select count(*) from members").getvalue(0, 0) }
     "<!doctype html><title>Members</title><h1>#{count} members</h1>"
   end
 
@@ -47,14 +55,14 @@ class MembersApp < Sinatra::Base
     limit = Integer(params.fetch("limit", 20), exception: false)
     raise Invalid.new(422, "limit must be 1 to 100, got #{params[:limit]}") unless limit&.between?(1, 100)
     rows = DB.with do |db|
-      db.exec_params("select #{MEMBER} from members order by id desc limit $1", [limit]).to_a
+      MembersApp.sql(db, "select #{MEMBER} from members order by id desc limit $1", [limit]).to_a
     end
     JSON.generate(rows)
   end
 
   get "/members/:id" do
     id = param_id
-    row = DB.with { |db| db.exec_params("select #{MEMBER} from members where id = $1", [id]).first }
+    row = DB.with { |db| MembersApp.sql(db, "select #{MEMBER} from members where id = $1", [id]).first }
     halt 404, JSON.generate(error: "not found") unless row
     JSON.generate(row)
   end
@@ -68,7 +76,7 @@ class MembersApp < Sinatra::Base
     raise Invalid.new(422, "invalid email #{input["email"].inspect}") unless email.length <= 254 && email.match?(EMAIL)
 
     row = DB.with do |db|
-      db.exec_params("insert into members (name, email) values ($1, $2) returning #{MEMBER}", [name, email]).first
+      MembersApp.sql(db, "insert into members (name, email) values ($1, $2) returning #{MEMBER}", [name, email]).first
     end
     status 201
     JSON.generate(row)
@@ -83,12 +91,12 @@ class MembersApp < Sinatra::Base
 
     receipt = DB.with do |db|
       db.transaction do
-        updated = db.exec_params(
+        updated = MembersApp.sql(db,
           "update members set balance_cents = balance_cents - $2 where id = $1 returning balance_cents",
           [member_id, amount]
         ).first
         raise Invalid.new(404, "not found") unless updated
-        payment_id = db.exec_params(
+        payment_id = MembersApp.sql(db,
           "insert into payments (member_id, amount_cents) values ($1, $2) returning id",
           [member_id, amount]
         ).getvalue(0, 0)

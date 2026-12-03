@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "insert into payments (member_id, amount_cents) values ($1, $2) returning id as \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "payments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2a59f915c694246a16a4249c9e3a1966dc939f087a8e304262200c5348a8b3f9"
+}

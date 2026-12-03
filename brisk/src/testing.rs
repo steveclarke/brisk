@@ -1,15 +1,15 @@
 use bytes::Bytes;
 use hyper::Method;
 
-use crate::{App, Response};
+use crate::{App, Postgres, Response};
 
 /// Calls an app directly, with no server or network. Get one from `app.test()`.
-pub struct TestClient {
-    app: App,
+pub struct TestClient<D: sqlx::Database = Postgres> {
+    app: App<D>,
 }
 
-impl TestClient {
-    pub(crate) fn new(app: App) -> TestClient {
+impl<D: sqlx::Database> TestClient<D> {
+    pub(crate) fn new(app: App<D>) -> TestClient<D> {
         TestClient { app }
     }
 

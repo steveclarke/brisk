@@ -21,7 +21,7 @@ pub async fn create(cx: Cx) -> Result {
     let payment: NewPayment = cx.json()?;
     let amount = payment.amount_cents.0;
 
-    let mut tx = cx.db.begin().await?;
+    let mut tx = cx.transaction().await?;
     let balance_cents = sqlx::query_scalar!(
         "update members set balance_cents = balance_cents - $2 where id = $1
          returning balance_cents",

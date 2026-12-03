@@ -5,89 +5,94 @@ use std::sync::Arc;
 use bytes::Bytes;
 use hyper::Method;
 
-use crate::{Cx, Db, Error, Response, Result, TestClient};
+use crate::{Cx, Db, Error, Postgres, Response, Result, TestClient};
 
 type BoxFuture = Pin<Box<dyn Future<Output = Result> + Send>>;
-type Handler = Arc<dyn Fn(Cx) -> BoxFuture + Send + Sync>;
+type Handler<D> = Arc<dyn Fn(Cx<D>) -> BoxFuture + Send + Sync>;
 
 enum Segment {
     Literal(&'static str),
     Param(&'static str),
 }
 
-struct Route {
+struct Route<D: sqlx::Database> {
     method: Method,
     pattern: &'static str,
     segments: Vec<Segment>,
-    handler: Handler,
+    handler: Handler<D>,
 }
 
 /// A brisk application: a database pool and a route table. Cheap to clone.
-#[derive(Clone)]
-pub struct App {
-    inner: Arc<Inner>,
+pub struct App<D: sqlx::Database = Postgres> {
+    inner: Arc<Inner<D>>,
 }
 
-struct Inner {
-    db: Db,
-    routes: Vec<Route>,
+impl<D: sqlx::Database> Clone for App<D> {
+    fn clone(&self) -> Self {
+        App { inner: self.inner.clone() }
+    }
 }
 
-impl App {
-    pub fn new(db: Db) -> App {
+struct Inner<D: sqlx::Database> {
+    db: Db<D>,
+    routes: Vec<Route<D>>,
+}
+
+impl<D: sqlx::Database> App<D> {
+    pub fn new(db: Db<D>) -> App<D> {
         App { inner: Arc::new(Inner { db, routes: Vec::new() }) }
     }
 
-    pub fn get<F, Fut>(self, pattern: &'static str, handler: F) -> App
+    pub fn get<F, Fut>(self, pattern: &'static str, handler: F) -> App<D>
     where
-        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        F: Fn(Cx<D>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result> + Send + 'static,
     {
         self.route(Method::GET, pattern, handler)
     }
 
-    pub fn post<F, Fut>(self, pattern: &'static str, handler: F) -> App
+    pub fn post<F, Fut>(self, pattern: &'static str, handler: F) -> App<D>
     where
-        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        F: Fn(Cx<D>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result> + Send + 'static,
     {
         self.route(Method::POST, pattern, handler)
     }
 
-    pub fn put<F, Fut>(self, pattern: &'static str, handler: F) -> App
+    pub fn put<F, Fut>(self, pattern: &'static str, handler: F) -> App<D>
     where
-        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        F: Fn(Cx<D>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result> + Send + 'static,
     {
         self.route(Method::PUT, pattern, handler)
     }
 
-    pub fn patch<F, Fut>(self, pattern: &'static str, handler: F) -> App
+    pub fn patch<F, Fut>(self, pattern: &'static str, handler: F) -> App<D>
     where
-        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        F: Fn(Cx<D>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result> + Send + 'static,
     {
         self.route(Method::PATCH, pattern, handler)
     }
 
-    pub fn delete<F, Fut>(self, pattern: &'static str, handler: F) -> App
+    pub fn delete<F, Fut>(self, pattern: &'static str, handler: F) -> App<D>
     where
-        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        F: Fn(Cx<D>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result> + Send + 'static,
     {
         self.route(Method::DELETE, pattern, handler)
     }
 
     /// A client that calls the app directly, with no network, for tests.
-    pub fn test(&self) -> TestClient {
+    pub fn test(&self) -> TestClient<D> {
         TestClient::new(self.clone())
     }
 
     /// Adds a route. Panics at startup on a malformed or duplicate pattern, so a bad route
     /// table never reaches a request.
-    fn route<F, Fut>(self, method: Method, pattern: &'static str, handler: F) -> App
+    fn route<F, Fut>(self, method: Method, pattern: &'static str, handler: F) -> App<D>
     where
-        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        F: Fn(Cx<D>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result> + Send + 'static,
     {
         assert!(pattern.starts_with('/'), "brisk: route {pattern:?} must start with /");
@@ -105,7 +110,7 @@ impl App {
             !inner.routes.iter().any(|r| r.method == method && r.pattern == pattern),
             "brisk: duplicate route {method} {pattern}"
         );
-        let handler: Handler = Arc::new(move |cx| Box::pin(handler(cx)));
+        let handler: Handler<D> = Arc::new(move |cx| Box::pin(handler(cx)));
         inner.routes.push(Route { method, pattern, segments, handler });
         App { inner: Arc::new(inner) }
     }

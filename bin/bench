@@ -1,21 +1,37 @@
 #!/usr/bin/env bash
 # Benchmarks the members app on brisk (Rust) against the same app on Sinatra (Ruby).
 #
-# Each app is started fresh on the shared Postgres, checked with bin/check, warmed up, then
-# loaded with oha for each scenario. The database is reseeded before each app. Results go to
-# bench/results/YYYY-MM-DD-HHMM.md.
+# Each round starts each app fresh on the shared Postgres, checks it with bin/check, reseeds the
+# database, warms every scenario, then loads each scenario with oha. Rounds alternate which app
+# goes first; the report gives the median of the rounds. Results go to bench/results/.
 #
-# Usage: bin/bench [seconds per scenario, default 15] [connections, default 64]
+# Usage: bin/bench [seconds per scenario, default 15] [connections, default 64] [rounds, default 3]
+# Environment: BACKEND (postgres, the default, or sqlite); DB_POOL (database connections per app,
+# default 50; Puma gets DB_POOL / 10 threads in each of its 10 workers).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; . ./.env; set +a
 
 duration="${1:-15}"
 connections="${2:-64}"
+rounds="${3:-3}"
+export DB_POOL="${DB_POOL:-50}"
+export WEB_CONCURRENCY=10
+export THREADS=$((DB_POOL / WEB_CONCURRENCY))
+export RUBY_YJIT_ENABLE=1
+backend="${BACKEND:-postgres}"
+case "$backend" in
+  postgres) rust_crate=members-rust;  rackup=config.ru;        db_url="$DATABASE_URL" ;;
+  sqlite)   rust_crate=members-sqlite; rackup=config_sqlite.ru; db_url="$SQLITE_DATABASE_URL" ;;
+  *) echo "BACKEND must be postgres or sqlite" >&2; exit 1 ;;
+esac
+export DATABASE_URL="$db_url"
+
 mkdir -p bench/results
-results="bench/results/$(date +%Y-%m-%d-%H%M).md"
-log_dir="$(mktemp -d)"
+results="bench/results/$(date +%Y-%m-%d-%H%M)-$backend.md"
+work="$(mktemp -d)"
 app_pid=""
+scenarios=(hello show list payment)
 
 stop_app() {
   if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
@@ -24,11 +40,14 @@ stop_app() {
   fi
   app_pid=""
 }
-cleanup() { stop_app; rm -rf "$log_dir"; }
+cleanup() { stop_app; rm -rf "$work"; }
 trap cleanup EXIT
 
 seed() {
-  docker compose exec -T postgres psql -q -U brisk brisk < bench/seed.sql
+  case "$backend" in
+    postgres) docker compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U brisk brisk < bench/seed.sql ;;
+    sqlite)   sqlite3 -bail "${SQLITE_DATABASE_URL#sqlite:}" < bench/seed-sqlite.sql >/dev/null ;;
+  esac
 }
 
 wait_for() {
@@ -40,63 +59,91 @@ wait_for() {
   exit 1
 }
 
-# Resident memory of a process and all its children, in MB.
-rss_mb() {
-  local pids
-  pids="$1 $(pgrep -P "$1" | tr '\n' ' ')"
-  ps -o rss= -p ${pids// /,} | awk '{ kb += $1 } END { printf "%.0f", kb / 1024 }'
+# Peak physical footprint of a process and its children, in MB. Unlike resident size, this
+# leaves out pages Puma's forked workers share with their parent.
+footprint_mb() {
+  local pid total=0 kb
+  for pid in "$1" $(pgrep -P "$1"); do
+    kb="$(footprint -p "$pid" 2>/dev/null | awk '/phys_footprint_peak:/ { v = $2; u = $3 } END {
+      if (u == "MB") v *= 1024; else if (u == "GB") v *= 1048576; printf "%d", v }')"
+    total=$((total + ${kb:-0}))
+  done
+  echo $((total / 1024))
 }
 
-# One oha run; prints "rps|p50 ms|p99 ms|non-2xx".
-load() {
-  local base="$1" scenario="$2" out
+oha_args() {
+  local base="$1" scenario="$2"
   case "$scenario" in
-    hello)   out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json "$base/hello")" ;;
-    show)    out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json \
-                  --rand-regex-url "$base/members/[1-9][0-9]{3}")" ;;
-    list)    out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json "$base/members?limit=20")" ;;
-    payment) out="$(oha -z "${duration}s" -c "$connections" --no-tui --output-format json -m POST \
-                  -H 'content-type: application/json' -d '{"amount_cents":100}' \
-                  --rand-regex-url "$base/members/[1-9][0-9]{3}/payments")" ;;
+    hello)   echo "$base/hello" ;;
+    show)    echo "--rand-regex-url $base/members/[1-9][0-9]{3}" ;;
+    list)    echo "$base/members?limit=20" ;;
+    payment) echo "-m POST -H content-type:application/json -d {\"amount_cents\":100} --rand-regex-url $base/members/[1-9][0-9]{3}/payments" ;;
   esac
-  jq -r '[
+}
+
+# One oha run; prints "rps p50ms p99ms errors". Errors are non-2xx responses plus connection
+# failures, leaving out the requests oha cuts off when the time runs out.
+load() {
+  local seconds="$1" base="$2" scenario="$3"
+  # shellcheck disable=SC2046
+  oha -z "${seconds}s" -c "$connections" --no-tui --output-format json $(oha_args "$base" "$scenario") |
+    jq -r '[
       (.summary.requestsPerSec | floor),
       (.latencyPercentiles.p50 * 1000 * 100 | round / 100),
       (.latencyPercentiles.p99 * 1000 * 100 | round / 100),
-      ([.statusCodeDistribution | to_entries[] | select(.key | test("^2") | not) | .value] | add // 0)
-    ] | join("|")' <<<"$out"
+      (([.statusCodeDistribution | to_entries[] | select(.key | test("^2") | not) | .value] | add // 0)
+        + ([.errorDistribution // {} | to_entries[] | select(.key | test("deadline") | not) | .value] | add // 0))
+    ] | join(" ")'
 }
 
-declare -A row
-scenarios=(hello show list payment)
+start_app() {
+  case "$1" in
+    rust)    "./target/release/$rust_crate" >"$work/rust.log" 2>&1 & ;;
+    sinatra) (cd apps/members-sinatra && exec bundle exec puma -C puma.rb "$rackup") >"$work/sinatra.log" 2>&1 & ;;
+  esac
+  app_pid=$!
+}
+
+base_url() {
+  case "$1" in
+    rust)    echo "http://127.0.0.1:$RUST_PORT" ;;
+    sinatra) echo "http://127.0.0.1:$SINATRA_PORT" ;;
+  esac
+}
 
 bench_app() {
-  local name="$1" base="$2"
-  seed
+  local name="$1" round="$2" base
+  base="$(base_url "$name")"
+  start_app "$name"
   wait_for "$base"
+  seed
   bin/check "$base" >/dev/null
   seed
-  oha -z 5s -c "$connections" --no-tui "$base/members/42" >/dev/null   # warm-up (YJIT, pools)
+  for scenario in "${scenarios[@]}"; do load 3 "$base" "$scenario" >/dev/null; done   # warm-up
   for scenario in "${scenarios[@]}"; do
-    row["$name,$scenario"]="$(load "$base" "$scenario")"
-    echo "  $name $scenario: ${row["$name,$scenario"]}" >&2
+    load "$duration" "$base" "$scenario" >"$work/$name.$scenario.$round"
+    echo "  round $round $name $scenario: $(cat "$work/$name.$scenario.$round")" >&2
   done
-  row["$name,rss"]="$(rss_mb "$app_pid")"
+  footprint_mb "$app_pid" >"$work/$name.memory.$round"
   stop_app
 }
 
+# Median of field $3 (1-based) across rounds for app $1, scenario $2.
+median() {
+  cat "$work/$1.$2".* | awk -v f="$3" '{ print $f }' | sort -g |
+    awk '{ v[NR] = $1 } END { print (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
+}
+spread() {
+  cat "$work/$1.$2".* | awk '{ print $1 }' | sort -g | awk 'NR == 1 { lo = $1 } { hi = $1 } END { print lo "-" hi }'
+}
+
 echo "building brisk (release)" >&2
-cargo build --release -q -p members-rust
+cargo build --release -q -p "$rust_crate"
 
-echo "brisk (Rust)" >&2
-./target/release/members-rust >"$log_dir/rust.log" 2>&1 &
-app_pid=$!
-bench_app rust "http://127.0.0.1:$RUST_PORT"
-
-echo "Sinatra (Ruby, Puma, YJIT)" >&2
-(cd apps/members-sinatra && RUBY_YJIT_ENABLE=1 exec bundle exec puma -C puma.rb config.ru) >"$log_dir/sinatra.log" 2>&1 &
-app_pid=$!
-bench_app sinatra "http://127.0.0.1:$SINATRA_PORT"
+for round in $(seq 1 "$rounds"); do
+  if (( round % 2 )); then order=(rust sinatra); else order=(sinatra rust); fi
+  for name in "${order[@]}"; do bench_app "$name" "$round"; done
+done
 
 describe() {
   case "$1" in
@@ -107,25 +154,36 @@ describe() {
   esac
 }
 
+yjit="$(cd apps/members-sinatra && ruby -e 'print RubyVM::YJIT.enabled? ? "on" : "off"')"
 {
-  echo "# brisk vs Sinatra, $(date '+%Y-%m-%d %H:%M')"
+  echo "# brisk vs Sinatra on $backend, $(date '+%Y-%m-%d %H:%M')"
   echo
-  echo "$(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores; oha, $connections connections, ${duration}s per scenario,"
-  echo "on the same machine as both apps and Postgres $(docker compose exec -T postgres postgres --version | awk '{print $3}') in Docker."
-  echo "Rust $(rustc --version | awk '{print $2}') release build; $(cd apps/members-sinatra && ruby -v | awk '{print $1, $2}') with YJIT, Puma 10 workers x 5 threads."
-  echo "Both apps hold 50 database connections."
+  if [[ "$backend" == postgres ]]; then
+    database="Postgres $(docker compose exec -T postgres postgres --version | awk '{print $3}') (in Docker Desktop)"
+  else
+    database="SQLite in WAL mode (a file opened by each app)"
+  fi
+  echo "- Machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, running oha, both apps and $database."
+  echo "- Load: oha, $connections connections, ${duration}s per scenario after a warm-up; median of $rounds rounds, alternating which app goes first."
+  echo "- brisk: Rust $(rustc --version | awk '{print $2}') release build, $DB_POOL database connections."
+  echo "- Sinatra: $(cd apps/members-sinatra && ruby -v | awk '{print $1, $2}'), YJIT $yjit, Puma $WEB_CONCURRENCY workers x $THREADS threads, $DB_POOL database connections."
   echo
   echo "| Scenario | brisk req/s | Sinatra req/s | Speed-up | brisk p50 / p99 ms | Sinatra p50 / p99 ms | Errors (brisk / Sinatra) |"
   echo "|---|---:|---:|---:|---|---|---|"
   for scenario in "${scenarios[@]}"; do
-    IFS='|' read -r r_rps r_p50 r_p99 r_err <<<"${row["rust,$scenario"]}"
-    IFS='|' read -r s_rps s_p50 s_p99 s_err <<<"${row["sinatra,$scenario"]}"
-    speedup="$(awk -v a="$r_rps" -v b="$s_rps" 'BEGIN { printf "%.1fx", a / b }')"
-    printf '| %s | %s | %s | %s | %s / %s | %s / %s | %s / %s |\n' \
-      "$(describe "$scenario")" "$r_rps" "$s_rps" "$speedup" "$r_p50" "$r_p99" "$s_p50" "$s_p99" "$r_err" "$s_err"
+    r_rps="$(median rust "$scenario" 1)"; s_rps="$(median sinatra "$scenario" 1)"
+    printf '| %s | %s (%s) | %s (%s) | %s | %s / %s | %s / %s | %s / %s |\n' \
+      "$(describe "$scenario")" \
+      "$r_rps" "$(spread rust "$scenario")" "$s_rps" "$(spread sinatra "$scenario")" \
+      "$(awk -v a="$r_rps" -v b="$s_rps" 'BEGIN { printf "%.1fx", a / b }')" \
+      "$(median rust "$scenario" 2)" "$(median rust "$scenario" 3)" \
+      "$(median sinatra "$scenario" 2)" "$(median sinatra "$scenario" 3)" \
+      "$(cat "$work/rust.$scenario".* | awk '{ s += $4 } END { print s }')" \
+      "$(cat "$work/sinatra.$scenario".* | awk '{ s += $4 } END { print s }')"
   done
   echo
-  echo "Memory after the run (resident, all processes): brisk ${row[rust,rss]} MB, Sinatra ${row[sinatra,rss]} MB."
+  echo "Requests per second are medians, with the range across rounds in brackets. Errors are totals across rounds."
+  echo "Peak memory (physical footprint, all processes, median): brisk $(median rust memory 1) MB, Sinatra $(median sinatra memory 1) MB."
 } | tee "$results"
 
 echo >&2

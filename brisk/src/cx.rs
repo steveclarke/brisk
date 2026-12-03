@@ -4,12 +4,12 @@ use bytes::Bytes;
 use hyper::Method;
 use serde::de::DeserializeOwned;
 
-use crate::{Db, Error};
+use crate::{Db, Error, Postgres};
 
 /// The request context every handler receives: the database and the parsed request.
-pub struct Cx {
-    /// The shared Postgres pool. Begin a transaction with `cx.db.begin().await?`.
-    pub db: Db,
+pub struct Cx<D: sqlx::Database = Postgres> {
+    /// The shared database pool. For a transaction, use `cx.transaction()`.
+    pub db: Db<D>,
     method: Method,
     path: String,
     query: Option<String>,
@@ -17,15 +17,15 @@ pub struct Cx {
     body: Bytes,
 }
 
-impl Cx {
+impl<D: sqlx::Database> Cx<D> {
     pub(crate) fn new(
-        db: Db,
+        db: Db<D>,
         method: Method,
         path: String,
         query: Option<String>,
         params: Vec<(&'static str, String)>,
         body: Bytes,
-    ) -> Cx {
+    ) -> Cx<D> {
         Cx { db, method, path, query, params, body }
     }
 
@@ -54,6 +54,18 @@ impl Cx {
             serde_json::error::Category::Data => Error::Unprocessable(e.to_string()),
             _ => Error::BadRequest(format!("invalid JSON: {e}")),
         })
+    }
+
+    /// Begins a transaction; commit it with `tx.commit().await?`. On SQLite this is
+    /// `BEGIN IMMEDIATE`, which takes the write lock up front, so a busy database makes the
+    /// request wait rather than fail halfway through (Rails 8 does the same).
+    pub async fn transaction(&self) -> Result<sqlx::Transaction<'static, D>, Error> {
+        let tx = if D::NAME == "SQLite" {
+            self.db.begin_with("BEGIN IMMEDIATE").await
+        } else {
+            self.db.begin().await
+        };
+        Ok(tx?)
     }
 
     pub fn method(&self) -> &Method {

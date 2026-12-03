@@ -1,0 +1,13 @@
+[package]
+name = "members-sqlite"
+version = "0.1.0"
+description = "The members API on brisk and SQLite"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+brisk.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

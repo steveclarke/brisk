@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "update members set balance_cents = balance_cents - $2 where id = $1\n         returning balance_cents as \"balance_cents!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "balance_cents!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "members",
+            "name": "balance_cents"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "36b715fe530ef56773037d5b822d046dc011a397046b95639fc32c23c61dcefc"
+}

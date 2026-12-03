@@ -12,7 +12,7 @@ use crate::{App, Error};
 /// Request bodies over this size are refused with 413.
 const BODY_LIMIT: usize = 1024 * 1024;
 
-impl App {
+impl<D: sqlx::Database> App<D> {
     /// Serves the app on `addr` (such as `"127.0.0.1:4567"`) until the process stops. Each
     /// connection runs on its own task across every core.
     pub async fn serve(self, addr: &str) -> std::io::Result<()> {

@@ -11,7 +11,7 @@ Laravel's Rust and Go betas and DHH's post on transaction scripts; the discussio
 - `apps/members-rust/`: the members app on brisk. `src/lib.rs` holds the whole route table.
 - `apps/members-sinatra/`: the same app in Sinatra, for the benchmark only.
 - `bin/check BASE_URL`: the same 16 requests against either app, each status code checked.
-- `bin/bench [seconds] [connections]`: benchmarks both apps; results in `bench/results/`.
+- `bin/bench [seconds] [connections] [rounds]`: benchmarks both apps (`DB_POOL` sets each app's database connections); results in `bench/results/`.
 - `.sqlx/`: saved query metadata, so the Rust code builds without a running database.
 
 ## Writing a brisk app
@@ -30,7 +30,7 @@ The conventions are fixed so every app, and every agent, writes each piece the s
 - **Transaction scripts, raw SQL:** each handler holds its own SQL, written with `sqlx::query!`,
   `query_as!` or `query_scalar!`, which check it against the database when the code compiles.
   There is no model or repository layer; repeating a query in two handlers is expected. A handler
-  that writes more than once opens `cx.db.begin()` and commits at the end.
+  that writes more than once opens `cx.transaction()` and commits at the end.
 - **Errors are `?`:** a missing row is 404, a unique violation 409, a check violation 422,
   anything else a logged 500. Use `brisk::Error` variants for anything else; never build an
   error response by hand.

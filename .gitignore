@@ -2,3 +2,4 @@
 .env
 .pc_env
 bench/results/*.json
+/db/*.sqlite3*
