@@ -9,9 +9,13 @@ Laravel's Rust and Go betas and DHH's post on transaction scripts; the discussio
 
 - `brisk/`: the framework (about 530 lines). `src/lib.rs` states its four rules.
 - `apps/members-rust/`: the members app on brisk. `src/lib.rs` holds the whole route table.
-- `apps/members-sinatra/`: the same app in Sinatra, for the benchmark only.
+- `apps/members-sqlite/`: the same brisk app on SQLite (`use brisk::sqlite::Cx`).
+- `apps/members-sinatra/`: the same app in Sinatra, on Postgres (`config.ru`) or SQLite
+  (`config_sqlite.ru`), for the benchmark only.
+- `apps/members-rails/`: the same app in Rails 8.1 with Active Record, for the benchmark only.
 - `bin/check BASE_URL`: the same 16 requests against either app, each status code checked.
-- `bin/bench [seconds] [connections] [rounds]`: benchmarks both apps (`DB_POOL` sets each app's database connections); results in `bench/results/`.
+- `bin/bench [seconds] [connections] [rounds]`: benchmarks all three (`BACKEND=sqlite` for SQLite,
+  `DB_POOL` for database connections per app); results in `bench/results/`.
 - `.sqlx/`: saved query metadata, so the Rust code builds without a running database.
 
 ## Writing a brisk app
